@@ -316,5 +316,7 @@ describe("trusted deployment CLI authentication", () => {
         "full build-server"
       );
     }
+    // --from uploads a finished bundle to the build server, which never runs the CLI's bundler
+    expect(() => validateTrustedDeployOptions({ ...options, from: "/bundle" })).not.toThrow();
   });
 });

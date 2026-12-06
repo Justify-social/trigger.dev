@@ -21,11 +21,19 @@ import { isCI, isWindows } from "std-env";
 import { x } from "tinyexec";
 import { z } from "zod";
 import chalk from "chalk";
-import type { CliApiClient } from "../apiClient.js";
+import { CliApiClient } from "../apiClient.js";
 import { buildWorker, writeContainerfile } from "../build/buildWorker.js";
 import { resolveAlwaysExternal } from "../build/externals.js";
+import { alwaysExternal } from "@trigger.dev/core/v3/build";
 import { createContextArchive, getArchiveSize } from "../deploy/archiveContext.js";
 import { createBundleArchive } from "../deploy/bundleArchive.js";
+import {
+  type BundleOutputManifest,
+  hashConfigSource,
+  missingForcedExternals,
+  readVerifiedBundleOutput,
+  writeBundleOutputManifest,
+} from "../deploy/bundleOutput.js";
 import {
   type BuildLogRenderer,
   BuildLogsMode,
@@ -40,7 +48,7 @@ import {
 } from "../deploy/buildPath.js";
 import { readCliVersionPolicy, warnAboutCliVersionPolicy } from "../deploy/cliVersionPolicy.js";
 import { S2 } from "@s2-dev/streamstore";
-import { mkdir, readFile, unlink } from "node:fs/promises";
+import { cp, mkdir, readdir, readFile, unlink } from "node:fs/promises";
 import {
   CommonCommandOptions,
   commonOptions,
@@ -56,6 +64,7 @@ import {
   archivePreviewBranch,
   runTrustedDeploy,
   shouldUseGithubOidc,
+  trustedDeployApiUrl,
   validateTrustedDeployOptions,
   type NativeBuildClient,
 } from "../deploy/trustedDeploy.js";
@@ -86,6 +95,7 @@ import { logger } from "../utilities/logger.js";
 import { getProjectClient, upsertBranch } from "../utilities/session.js";
 import { getTmpDir } from "../utilities/tempDirectories.js";
 import { outputEnv, spinner } from "../utilities/windows.js";
+import { VERSION } from "../version.js";
 import { login } from "./login.js";
 import { updateTriggerPackages } from "./update.js";
 
@@ -118,6 +128,9 @@ const DeployCommandOptions = CommonCommandOptions.extend({
   depotBuild: z.boolean().default(false),
   localBundle: z.boolean().default(false),
   fromBundle: z.string().optional(),
+  buildOnly: z.boolean().default(false),
+  output: z.string().optional(),
+  from: z.string().optional(),
   detach: z.boolean().default(false),
   plain: z.boolean().default(false),
   buildLogs: BuildLogsMode.default("compact"),
@@ -317,11 +330,43 @@ export function configureDeployCommand(program: Command) {
       .addOption(
         new CommandOption(
           "--from-bundle <dir>",
-          "Internal: build the image from a pre-built bundle directory. Implies a local build."
+          "Alias for --from with --local-build. Use --from instead."
         )
           .implies({ localBuild: true })
           .conflicts(["nativeBuild", "nativeBuildServer", "depotBuild", "localBundle", "detach"])
           .hideHelp()
+      )
+      .addOption(
+        new CommandOption(
+          "--build-only",
+          "Bundle the project without logging in or calling the API, and write the bundle to --output. Deploy it later with --from."
+        ).conflicts([
+          "from",
+          "fromBundle",
+          "localBuild",
+          "forceLocalBuild",
+          "nativeBuild",
+          "nativeBuildServer",
+          "depotBuild",
+          "localBundle",
+          "detach",
+          "dryRun",
+          "skipPromotion",
+          "externalId",
+          "force",
+        ])
+      )
+      .addOption(
+        new CommandOption(
+          "--output <dir>",
+          "The directory --build-only writes the bundle to. It must not exist or be empty."
+        )
+      )
+      .addOption(
+        new CommandOption(
+          "--from <dir>",
+          "Deploy a bundle written by --build-only, without bundling again. Uses the native build server unless --local-build is passed."
+        ).conflicts(["fromBundle", "depotBuild", "localBundle"])
       )
       .addOption(
         new CommandOption(
@@ -364,11 +409,28 @@ async function deployCommand(dir: string, options: unknown) {
 }
 
 async function _deployCommand(dir: string, options: DeployCommandOptions) {
-  const useOidc = shouldUseGithubOidc(options.authMethod, process.env.TRIGGER_ACCESS_TOKEN);
+  if (options.buildOnly) {
+    if (!options.output) {
+      throw new Error("--build-only requires --output <dir>.");
+    }
+
+    if (options.authMethod === "oidc") {
+      throw new Error(
+        "--build-only does not authenticate, so it cannot be used with --auth-method oidc."
+      );
+    }
+  } else if (options.output) {
+    throw new Error("--output requires --build-only.");
+  }
+
+  const useOidc =
+    !options.buildOnly && shouldUseGithubOidc(options.authMethod, process.env.TRIGGER_ACCESS_TOKEN);
   if (useOidc) validateTrustedDeployOptions(options);
   const nativeOnlyError = nativeOnlyFlagError({
     ...options,
-    nativeBuildServer: options.nativeBuildServer || useOidc,
+    // --from uploads the bundle to the native build server unless --local-build is passed
+    nativeBuildServer:
+      options.nativeBuildServer || useOidc || (Boolean(options.from) && !options.localBuild),
   });
   if (nativeOnlyError) {
     throw new Error(nativeOnlyError);
@@ -395,7 +457,11 @@ async function _deployCommand(dir: string, options: DeployCommandOptions) {
   }
 
   if (!options.plain) {
-    intro(`Deploying to ${options.env}${options.skipPromotion ? " (without promotion)" : ""}`);
+    intro(
+      options.buildOnly
+        ? `Building a bundle for ${options.env}`
+        : `Deploying to ${options.env}${options.skipPromotion ? " (without promotion)" : ""}`
+    );
   }
 
   if (!options.skipUpdateCheck) {
@@ -407,8 +473,19 @@ async function _deployCommand(dir: string, options: DeployCommandOptions) {
 
   verifyDirectory(dir, projectPath);
 
+  if (options.buildOnly) {
+    await handleBuildOnly(projectPath, options.output!, options);
+    return;
+  }
+
   if (useOidc) {
-    await runTrustedDeploy(projectPath, options, handleNativeBuildServerDeploy);
+    await runTrustedDeploy(
+      projectPath,
+      options,
+      options.from
+        ? (args) => handleTrustedFromBundleDeploy({ ...args, projectPath })
+        : handleNativeBuildServerDeploy
+    );
     return;
   }
 
@@ -438,9 +515,25 @@ async function _deployCommand(dir: string, options: DeployCommandOptions) {
     logger.debug("Using project ref from env", { ref: envVars.TRIGGER_PROJECT_REF });
   }
 
-  if (options.fromBundle) {
+  if (options.from && !options.localBuild) {
+    await handleFromBundleNativeDeploy({
+      bundleDir: options.from,
+      projectPath,
+      options,
+      dashboardUrl: authorization.dashboardUrl,
+      auth: authorization.auth,
+      userId: userIdForDeploy(authorization),
+      projectRefOverride: options.projectRef ?? envVars.TRIGGER_PROJECT_REF,
+    });
+    return;
+  }
+
+  const fromBundleDir = options.from ?? options.fromBundle;
+
+  if (fromBundleDir) {
     await handleFromBundleDeploy({
-      bundleDir: options.fromBundle,
+      bundleDir: fromBundleDir,
+      projectPath,
       options,
       dashboardUrl: authorization.dashboardUrl,
       auth: authorization.auth,
@@ -1727,61 +1820,145 @@ async function handleLocalBundleDeploy({
     throw buildError;
   }
 
-  const bundleManifest = buildManifest;
-  const bundleOutputPath = destination.path;
-
-  // Extensions can set undefined values at runtime despite the manifest type
-  const bundleBuildEnvVars = Object.fromEntries(
-    Object.entries(buildManifest.build.env ?? {}).filter(
-      (entry): entry is [string, string] => typeof entry[1] === "string"
-    )
-  );
-
   if (options.dryRun) {
     logger.info(`Dry run complete. View the built bundle at ${destination.path}`);
     return;
   }
 
   // Sync BEFORE init: init enqueues the build synchronously, so a post-init sync races a fast build
-  const childVars = buildManifest.deploy.sync?.env ?? {};
-  const parentVars = buildManifest.deploy.sync?.parentEnv ?? {};
-  const secretChildVars = buildManifest.deploy.sync?.secretEnv ?? {};
-  const secretParentVars = buildManifest.deploy.sync?.secretParentEnv ?? {};
+  await syncBundleEnvVars({
+    apiClient,
+    projectRef: config.project,
+    options,
+    bundleManifest: buildManifest,
+    branch,
+  });
+
+  const configFilePath =
+    config.configFile !== undefined
+      ? relative(config.workspaceDir, config.configFile).replace(/\\/g, "/")
+      : undefined;
+
+  await uploadBundleAndDeploy({
+    apiClient,
+    bundlePath: destination.path,
+    bundleManifest: buildManifest,
+    archivePath,
+    projectRef: config.project,
+    type: config.features.run_engine_v2 ? "MANAGED" : "V1",
+    // config.runtime (not the manifest runtime) to match classic native deploys
+    runtime: config.runtime,
+    configFilePath,
+    dashboardUrl,
+    options,
+    userId,
+    gitMeta,
+    branch,
+  });
+}
+
+function bundleSyncVars(bundleManifest: BuildManifest, branch: string | undefined) {
+  const childVars = bundleManifest.deploy.sync?.env ?? {};
+  const parentVars = bundleManifest.deploy.sync?.parentEnv ?? {};
+  const secretChildVars = bundleManifest.deploy.sync?.secretEnv ?? {};
+  const secretParentVars = bundleManifest.deploy.sync?.secretParentEnv ?? {};
 
   const hasVarsToSync =
     Object.keys(childVars).length > 0 ||
     Object.keys(secretChildVars).length > 0 ||
     // Only sync parent variables if this is a branch environment
-    (branch && (Object.keys(parentVars).length > 0 || Object.keys(secretParentVars).length > 0));
+    Boolean(
+      branch && (Object.keys(parentVars).length > 0 || Object.keys(secretParentVars).length > 0)
+    );
 
-  if (!options.skipSyncEnvVars) {
-    if (hasVarsToSync) {
-      const uploadResult = await syncEnvVarsWithServer(
-        apiClient,
-        config.project,
-        options.env,
-        childVars,
-        parentVars,
-        secretChildVars,
-        secretParentVars
-      );
+  return { childVars, parentVars, secretChildVars, secretParentVars, hasVarsToSync };
+}
 
-      if (!uploadResult.success) {
-        throw new Error(`Failed to sync env vars with the server: ${uploadResult.error}`);
-      }
+async function syncBundleEnvVars({
+  apiClient,
+  projectRef,
+  options,
+  bundleManifest,
+  branch,
+}: {
+  apiClient: CliApiClient;
+  projectRef: string;
+  options: DeployCommandOptions;
+  bundleManifest: BuildManifest;
+  branch?: string;
+}) {
+  const { childVars, parentVars, secretChildVars, secretParentVars, hasVarsToSync } =
+    bundleSyncVars(bundleManifest, branch);
 
-      logger.debug("Synced env vars with the server");
-    }
-  } else if (hasVarsToSync) {
+  if (!hasVarsToSync) {
+    return;
+  }
+
+  if (options.skipSyncEnvVars) {
     logger.log(
       "Skipping syncing env vars. The environment variables in your project have changed, but the --skip-sync-env-vars flag was provided."
     );
+    return;
   }
+
+  const uploadResult = await syncEnvVarsWithServer(
+    apiClient,
+    projectRef,
+    options.env,
+    childVars,
+    parentVars,
+    secretChildVars,
+    secretParentVars
+  );
+
+  if (!uploadResult.success) {
+    throw new Error(`Failed to sync env vars with the server: ${uploadResult.error}`);
+  }
+
+  logger.debug("Synced env vars with the server");
+}
+
+// Uploads a built bundle and builds its image on the build server, without bundling again
+async function uploadBundleAndDeploy({
+  apiClient,
+  bundlePath,
+  bundleManifest,
+  archivePath,
+  projectRef,
+  type,
+  runtime,
+  configFilePath,
+  dashboardUrl,
+  options,
+  userId,
+  gitMeta,
+  branch,
+}: {
+  apiClient: NativeBuildClient;
+  bundlePath: string;
+  bundleManifest: BuildManifest;
+  archivePath: string;
+  projectRef: string;
+  type: "MANAGED" | "V1";
+  runtime: string | undefined;
+  configFilePath: string | undefined;
+  dashboardUrl: string;
+  options: DeployCommandOptions;
+  userId?: string;
+  gitMeta?: GitMeta;
+  branch?: string;
+}) {
+  // Extensions can set undefined values at runtime despite the manifest type
+  const bundleBuildEnvVars = Object.fromEntries(
+    Object.entries(bundleManifest.build.env ?? {}).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string"
+    )
+  );
 
   const $deploymentSpinner = spinner({ plain: options.plain });
   $deploymentSpinner.start("Preparing deployment files");
 
-  await createBundleArchive(bundleOutputPath, archivePath);
+  await createBundleArchive(bundlePath, archivePath);
 
   const archiveSize = await getArchiveSize(archivePath);
   const sizeMB = (archiveSize / 1024 / 1024).toFixed(2);
@@ -1811,7 +1988,7 @@ async function handleLocalBundleDeploy({
     log.error(
       chalk.bold(
         chalkError(
-          "This server does not support --local-bundle deploys yet. Deploy without --local-bundle instead."
+          "This server does not support bundle deploys yet. Deploy without --local-bundle or --from instead."
         )
       )
     );
@@ -1863,18 +2040,12 @@ async function handleLocalBundleDeploy({
 
   $deploymentSpinner.message("Deployment files uploaded");
 
-  const configFilePath =
-    config.configFile !== undefined
-      ? relative(config.workspaceDir, config.configFile).replace(/\\/g, "/")
-      : undefined;
-
   const initializeDeploymentResult = await apiClient.initializeDeployment({
     contentHash: bundleManifest.contentHash,
     userId,
     gitMeta,
-    type: config.features.run_engine_v2 ? "MANAGED" : "V1",
-    // config.runtime (not the manifest runtime) to match classic native deploys
-    runtime: config.runtime,
+    type,
+    runtime,
     isNativeBuild: true,
     artifactKey,
     skipPromotion: options.skipPromotion,
@@ -1896,7 +2067,7 @@ async function handleLocalBundleDeploy({
 
   const { rawDeploymentLink, rawTestLink } = buildDeploymentLinks({
     dashboardUrl,
-    projectRef: config.project,
+    projectRef,
     env: options.env,
     branch,
     shortCode: deployment.shortCode,
@@ -2250,21 +2421,7 @@ async function buildAndFinalizeFromBundle({
 
 // Runs only the container build from a pre-built bundle dir, skipping config loading
 // entirely. Attach mode is the supported flow (build server); fresh-init is for testing.
-async function handleFromBundleDeploy({
-  bundleDir,
-  options,
-  dashboardUrl,
-  auth,
-  existingDeploymentId,
-  projectRefOverride,
-}: {
-  bundleDir: string;
-  options: DeployCommandOptions;
-  dashboardUrl: string;
-  auth: { accessToken: string; apiUrl: string };
-  existingDeploymentId?: string;
-  projectRefOverride?: string;
-}) {
+async function readBundleDir(bundleDir: string) {
   const bundlePath = resolve(process.cwd(), bundleDir);
 
   if (!isDirectory(bundlePath)) {
@@ -2294,7 +2451,352 @@ async function handleFromBundleDeploy({
     throw new Error(`Invalid build.json in the bundle directory: ${manifestResult.error.message}`);
   }
 
-  const bundleManifest = manifestResult.data;
+  return { bundlePath, bundleManifest: manifestResult.data };
+}
+
+async function verifyFromBundle(
+  bundlePath: string,
+  bundleManifest: BuildManifest,
+  options: DeployCommandOptions,
+  projectPath: string
+) {
+  const outputManifest = await readVerifiedBundleOutput(bundlePath, {
+    cliVersion: VERSION,
+    environment: options.env,
+    contentHash: bundleManifest.contentHash,
+  });
+
+  if (outputManifest.configFile && outputManifest.configHash) {
+    const configPath = join(projectPath, outputManifest.configFile);
+    const [readError, configSource] = await tryCatch(readFile(configPath));
+
+    if (readError) {
+      log.warn(`Could not read ${configPath} to check it against the bundle`);
+    } else if (hashConfigSource(configSource) !== outputManifest.configHash) {
+      throw new Error(
+        `${outputManifest.configFile} has changed since the bundle was built. Build the bundle again.`
+      );
+    }
+  }
+
+  logger.debug("Verified bundle", { bundlePath, outputManifest });
+
+  return outputManifest;
+}
+
+async function checkForcedExternals(client: CliApiClient, outputManifest: BundleOutputManifest) {
+  const missing = missingForcedExternals(
+    outputManifest.forcedExternals,
+    await resolveAlwaysExternal(client)
+  );
+
+  if (missing.length > 0) {
+    throw new Error(
+      `The bundle includes packages that must be external: ${missing.join(", ")}. Build it again with the latest CLI.`
+    );
+  }
+}
+
+// Bundles from local config only: no login and no API call
+async function handleBuildOnly(
+  projectPath: string,
+  outputDir: string,
+  options: DeployCommandOptions
+) {
+  const destination = resolve(process.cwd(), outputDir);
+
+  if (isDirectory(destination) && (await readdir(destination)).length > 0) {
+    throw new Error(`--output ${destination} is not empty.`);
+  }
+
+  await mkdir(destination, { recursive: true });
+
+  const envVars = resolveLocalEnvVars(options.envFile);
+
+  const resolvedConfig = await loadConfig({
+    cwd: projectPath,
+    overrides: { project: options.projectRef ?? envVars.TRIGGER_PROJECT_REF },
+    configFile: options.config,
+  });
+
+  logger.debug("Resolved config", resolvedConfig);
+
+  const branch =
+    options.env === "preview"
+      ? getBranch({
+          specified: options.branch,
+          gitMeta: await createGitMeta(resolvedConfig.workspaceDir),
+        })
+      : undefined;
+
+  if (options.env === "preview" && !branch) {
+    throw new Error(
+      "Didn't auto-detect preview branch, so you need to specify one. Pass --branch <branch>."
+    );
+  }
+
+  // Build extensions read the process env (and --env-file) instead of the server's variables
+  loadDotEnvVars(resolvedConfig.workingDir, options.envFile);
+
+  // The CLI's own list stands in for the server's; --from checks it against the server
+  const forcedExternals = [...alwaysExternal];
+
+  // Bundle inside the project, like a normal deploy, so the local indexer resolves its dependencies
+  const buildDir = getTmpDir(resolvedConfig.workingDir, "build");
+
+  const $buildSpinner = spinner({ plain: options.plain });
+
+  const [error, buildManifest] = await tryCatch(
+    buildWorker({
+      target: "deploy",
+      environment: options.env,
+      branch,
+      destination: buildDir.path,
+      resolvedConfig,
+      rewritePaths: true,
+      envVars: {},
+      forcedExternals,
+      plain: options.plain,
+      listener: {
+        onBundleStart() {
+          $buildSpinner.start("Building trigger code");
+        },
+        onBundleComplete(result) {
+          $buildSpinner.stop("Successfully built code");
+          logger.debug("Bundle result", result);
+        },
+      },
+    })
+  );
+
+  if (error) {
+    $buildSpinner.stop("Failed to build code");
+    throw error;
+  }
+
+  await cp(buildDir.path, destination, { recursive: true });
+
+  const configFile = resolvedConfig.configFile;
+
+  const outputManifest = await writeBundleOutputManifest(destination, {
+    cliVersion: VERSION,
+    contentHash: buildManifest.contentHash,
+    configFile: configFile
+      ? relative(resolvedConfig.workingDir, configFile).replace(/\\/g, "/")
+      : undefined,
+    configHash: configFile ? hashConfigSource(await readFile(configFile)) : undefined,
+    environment: options.env,
+    branch,
+    forcedExternals,
+  });
+
+  setGithubActionsOutputAndEnvVars({
+    envVars: {},
+    outputs: {
+      bundleDir: destination,
+      contentHash: outputManifest.contentHash,
+      bundleHash: outputManifest.bundleHash,
+    },
+  });
+
+  const message = `Bundle written to ${destination} (bundle hash ${outputManifest.bundleHash}). Deploy it with \`trigger deploy --from ${outputDir}\``;
+
+  if (options.plain) {
+    console.log(message);
+  } else {
+    outro(message);
+  }
+}
+
+// Deploys a --build-only bundle with an access token, building its image on the build server
+async function handleFromBundleNativeDeploy({
+  bundleDir,
+  projectPath,
+  options,
+  dashboardUrl,
+  auth,
+  userId,
+  projectRefOverride,
+}: {
+  bundleDir: string;
+  projectPath: string;
+  options: DeployCommandOptions;
+  dashboardUrl: string;
+  auth: { accessToken: string; apiUrl: string };
+  userId?: string;
+  projectRefOverride?: string;
+}) {
+  const { bundlePath, bundleManifest } = await readBundleDir(bundleDir);
+  const outputManifest = await verifyFromBundle(bundlePath, bundleManifest, options, projectPath);
+
+  // --dry-run must never touch the server
+  if (options.dryRun) {
+    logger.info(`Dry run complete. Verified bundle at ${bundlePath}`);
+    return;
+  }
+
+  const projectRef = projectRefOverride ?? bundleManifest.config.project;
+  const gitMeta = await createGitMeta(projectPath);
+
+  const branch =
+    options.env === "preview" ? getBranch({ specified: options.branch, gitMeta }) : undefined;
+
+  if (options.env === "preview") {
+    if (!branch) {
+      throw new Error(
+        "Didn't auto-detect preview branch, so you need to specify one. Pass --branch <branch>."
+      );
+    }
+
+    if (branch !== outputManifest.branch) {
+      throw new Error(
+        `The bundle was built for the preview branch "${outputManifest.branch}", not "${branch}".`
+      );
+    }
+
+    await upsertBranch({
+      accessToken: auth.accessToken,
+      apiUrl: auth.apiUrl,
+      projectRef,
+      branch,
+      gitMeta,
+    });
+  }
+
+  const projectClient = await getProjectClient({
+    accessToken: auth.accessToken,
+    apiUrl: auth.apiUrl,
+    projectRef,
+    env: options.env,
+    branch,
+    profile: options.profile,
+  });
+
+  if (!projectClient) {
+    throw new Error("Failed to get project client");
+  }
+
+  warnAboutCliVersionPolicy(
+    await readCliVersionPolicy(
+      deploySettingsReader(projectClient.client, projectRef, options.env),
+      {
+        attachedToDeployment: false,
+      }
+    )
+  );
+
+  await checkForcedExternals(projectClient.client, outputManifest);
+
+  // Sync BEFORE init: init enqueues the build synchronously, so a post-init sync races a fast build
+  await syncBundleEnvVars({
+    apiClient: projectClient.client,
+    projectRef,
+    options,
+    bundleManifest,
+    branch,
+  });
+
+  await uploadBundleAndDeploy({
+    apiClient: projectClient.client,
+    bundlePath,
+    bundleManifest,
+    archivePath: join(getTmpDir(projectPath, "deploy").path, "deploy.tar.gz"),
+    projectRef,
+    type: "MANAGED",
+    runtime: bundleManifest.runtime,
+    configFilePath: undefined,
+    dashboardUrl,
+    options,
+    userId,
+    gitMeta,
+    branch,
+  });
+}
+
+// Deploys a --build-only bundle with GitHub OIDC instead of an access token
+async function handleTrustedFromBundleDeploy({
+  apiClient,
+  config,
+  dashboardUrl,
+  options,
+  branch,
+  projectPath,
+}: {
+  apiClient: NativeBuildClient;
+  config: Awaited<ReturnType<typeof loadConfig>>;
+  dashboardUrl: string;
+  options: DeployCommandOptions;
+  branch?: string;
+  projectPath: string;
+}) {
+  const { bundlePath, bundleManifest } = await readBundleDir(options.from!);
+  const outputManifest = await verifyFromBundle(bundlePath, bundleManifest, options, projectPath);
+
+  if (bundleManifest.config.project !== config.project) {
+    throw new Error(
+      `The bundle was built for project ${bundleManifest.config.project}, not ${config.project}.`
+    );
+  }
+
+  if (options.env === "preview" && branch !== outputManifest.branch) {
+    throw new Error(
+      `The bundle was built for the preview branch "${outputManifest.branch}", not "${branch}".`
+    );
+  }
+
+  await checkForcedExternals(new CliApiClient(trustedDeployApiUrl(options)), outputManifest);
+
+  // Trusted deploys never accept build arguments from the caller
+  if (Object.keys(bundleManifest.build.env ?? {}).length > 0) {
+    throw new Error(
+      "This bundle sets build environment variables, which OIDC deploys do not accept. Deploy it with an access token instead."
+    );
+  }
+
+  if (bundleSyncVars(bundleManifest, branch).hasVarsToSync && !options.skipSyncEnvVars) {
+    throw new Error(
+      "This bundle has environment variables to sync, which OIDC deploys cannot do. Deploy it with an access token, or pass --skip-sync-env-vars."
+    );
+  }
+
+  await uploadBundleAndDeploy({
+    apiClient,
+    bundlePath,
+    bundleManifest,
+    archivePath: join(getTmpDir(projectPath, "deploy").path, "deploy.tar.gz"),
+    projectRef: config.project,
+    type: "MANAGED",
+    runtime: bundleManifest.runtime,
+    configFilePath: undefined,
+    dashboardUrl,
+    options,
+    branch,
+  });
+}
+
+async function handleFromBundleDeploy({
+  bundleDir,
+  projectPath,
+  options,
+  dashboardUrl,
+  auth,
+  existingDeploymentId,
+  projectRefOverride,
+}: {
+  bundleDir: string;
+  projectPath: string;
+  options: DeployCommandOptions;
+  dashboardUrl: string;
+  auth: { accessToken: string; apiUrl: string };
+  existingDeploymentId?: string;
+  projectRefOverride?: string;
+}) {
+  const { bundlePath, bundleManifest } = await readBundleDir(bundleDir);
+
+  // --from (unlike the older --from-bundle) only deploys bundles written by --build-only
+  if (options.from) {
+    await verifyFromBundle(bundlePath, bundleManifest, options, projectPath);
+  }
 
   // --dry-run must never touch the server
   if (options.dryRun) {

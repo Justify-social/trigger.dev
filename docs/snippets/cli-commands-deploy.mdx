@@ -40,6 +40,22 @@ It performs a few steps to deploy:
 
 When deploying from CI/CD environments such as GitHub Actions, GitLab CI, or Jenkins, you need to authenticate non-interactively by setting the `TRIGGER_ACCESS_TOKEN` environment variable. Please see the [CI / GitHub Actions guide](/github-actions) for more information.
 
+### Building without credentials
+
+You can split a deploy into a build step that needs no credentials and a deploy step that does. This lets CI bundle code that hasn't been merged yet in a job that holds no deploy token, then deploy that exact bundle later from a trusted job.
+
+```bash
+# No login, no TRIGGER_ACCESS_TOKEN, no API calls
+npx trigger.dev@latest deploy --build-only --output ./trigger-bundle --env prod
+
+# Later, with TRIGGER_ACCESS_TOKEN or GitHub OIDC
+npx trigger.dev@latest deploy --from ./trigger-bundle --env prod
+```
+
+`--build-only` writes the bundle and a `trigger-bundle.json` manifest. The manifest records the CLI version, the target environment, the bundle's content hash, a hash of every file in the bundle and a hash of your config file. `--from` checks all of these before it uploads anything, and refuses a bundle that has changed since it was built. Then it builds the image from the bundle on the build server, without bundling again. Use the same CLI version for both steps.
+
+A build-only bundle doesn't include your environment's variables, because it never reads them from the server. Build extensions see only the process environment and `--env-file`. `--from` syncs any variables your extensions declare, as a normal deploy does.
+
 ## Arguments
 
 ```
@@ -125,6 +141,21 @@ npx trigger.dev@latest deploy [path]
 
 <ParamField body="Local build" type="--local-build">
   Force building the deployment image locally using your local Docker. This is automatic when self-hosting.
+</ParamField>
+
+<ParamField body="Build only" type="--build-only">
+  Bundle the project without logging in or calling the API, and write the bundle to `--output`.
+  Deploy it later with `--from`. See [Building without credentials](#building-without-credentials).
+</ParamField>
+
+<ParamField body="Output" type="--output">
+  The directory `--build-only` writes the bundle to. It must not exist or must be empty.
+</ParamField>
+
+<ParamField body="From" type="--from">
+  Deploy a bundle written by `--build-only` without bundling again. The image is built on the build
+  server, or with your local Docker if you also pass `--local-build`. Works with GitHub OIDC
+  [trusted publishing](/deployment/trusted-publishing).
 </ParamField>
 
 <ParamField body="Build logs" type="--build-logs">

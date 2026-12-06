@@ -135,6 +135,7 @@ function createTrustedDeployClient(
       const input = PrepareTrustedDeployRequest.parse({
         ...target,
         contentLength: body.contentLength,
+        ...(body.type === "deployment_bundle" ? { artifactType: "deployment_bundle" } : {}),
       });
       return wrapZodFetch(
         PrepareTrustedDeployResponse,
@@ -155,6 +156,7 @@ function createTrustedDeployClient(
         skipPromotion: body.skipPromotion,
         externalId: body.externalId,
         force: body.force,
+        ...(body.fromBundle ? { fromBundle: true, contentHash: body.contentHash } : {}),
       });
       // ponytail: do not retry uncertain submits until the server supports idempotency on artifactKey.
       const result = await wrapZodFetch(

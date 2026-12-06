@@ -110,6 +110,8 @@ const TrustedDeployTarget = z.object({
 
 export const PrepareTrustedDeployRequest = TrustedDeployTarget.extend({
   contentLength: z.number().int().positive(),
+  // A bundle built by `deploy --build-only`, rather than the source workspace
+  artifactType: z.enum(["deployment_context", "deployment_bundle"]).optional(),
 })
   .strict()
   .superRefine(validateBranch);
@@ -138,10 +140,26 @@ export const SubmitTrustedDeployRequest = TrustedDeployTarget.extend({
   skipPromotion: z.boolean().optional(),
   externalId: z.string().trim().min(1).max(EXTERNAL_DEPLOYMENT_ID_MAX_LENGTH).optional(),
   force: z.boolean().optional(),
+  fromBundle: z.literal(true).optional(),
+  contentHash: z.string().min(1).max(256).optional(),
 })
   .strict()
   .superRefine((value, ctx) => {
     validateBranch(value, ctx);
+    if (value.fromBundle && !value.contentHash) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["contentHash"],
+        message: "fromBundle requires contentHash.",
+      });
+    }
+    if (!value.fromBundle && value.contentHash) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["fromBundle"],
+        message: "contentHash requires fromBundle.",
+      });
+    }
     if (value.force && !value.externalId) {
       ctx.addIssue({ code: "custom", path: ["force"], message: "force requires externalId." });
     }

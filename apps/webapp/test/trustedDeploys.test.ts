@@ -376,4 +376,23 @@ describe("trusted deployment authorization", () => {
       expect(SubmitTrustedDeployRequest.safeParse({ ...submission, ...extra }).success).toBe(false);
     }
   });
+
+  // Catches: a trusted bundle submit without the hash it was built with, or carrying build arguments.
+  it("accepts a bundle submit only with its content hash and without build arguments", () => {
+    const bundle = {
+      projectRef: "proj_test",
+      env: "prod",
+      artifactKey: "bundles/proj_test/prod/bundle.tar.gz",
+      fromBundle: true,
+      contentHash: "content-hash",
+    };
+    expect(SubmitTrustedDeployRequest.safeParse(bundle).success).toBe(true);
+    for (const invalid of [
+      { ...bundle, contentHash: undefined },
+      { ...bundle, buildEnvVars: { SECRET: "value" } },
+      { ...bundle, fromBundle: undefined },
+    ]) {
+      expect(SubmitTrustedDeployRequest.safeParse(invalid).success).toBe(false);
+    }
+  });
 });

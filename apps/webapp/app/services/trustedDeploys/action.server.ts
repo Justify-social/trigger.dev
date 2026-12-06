@@ -76,7 +76,12 @@ const environmentLimiter = new RateLimiter({
   ephemeralCache: false,
   logFailure: false,
 });
-const PreparedArtifact = z.object({ binding: z.string(), environmentId: z.string() });
+const PreparedArtifact = z.object({
+  binding: z.string(),
+  environmentId: z.string(),
+  // Absent on uploads prepared before bundle deploys were supported
+  artifactType: z.enum(["deployment_context", "deployment_bundle"]).default("deployment_context"),
+});
 const environmentTypes = { staging: "STAGING", preview: "PREVIEW", prod: "PRODUCTION" } as const;
 const responseHeaders = { "Cache-Control": "no-store" };
 
@@ -220,8 +225,9 @@ export const prepareAction = trustedDeployRoute(
       environment = toAuthenticated(branch);
     }
 
+    const artifactType = input.artifactType ?? "deployment_context";
     const artifact = await new ArtifactsService().createArtifact(
-      "deployment_context",
+      artifactType,
       environment,
       input.contentLength
     );
@@ -235,7 +241,7 @@ export const prepareAction = trustedDeployRoute(
     await redis.setex(
       artifactCacheKey(artifact.value.artifactKey),
       PREPARED_ARTIFACT_TTL_SECONDS,
-      JSON.stringify({ binding, environmentId: environment.id })
+      JSON.stringify({ binding, environmentId: environment.id, artifactType })
     );
     return json(
       {
@@ -276,8 +282,12 @@ export const submitAction = trustedDeployRoute(
       return failure("Deployment environment not found.", 404);
     }
     const environment = toAuthenticated(environmentRow);
+    const fromBundle = input.fromBundle === true;
+    if (fromBundle !== (prepared.data.artifactType === "deployment_bundle")) {
+      return failure("The prepared upload does not match the deployment type.", 403);
+    }
     if (
-      !input.artifactKey.startsWith("deployments/") ||
+      !input.artifactKey.startsWith(fromBundle ? "bundles/" : "deployments/") ||
       !isArtifactKeyOwnedBy(environment, input.artifactKey)
     ) {
       return failure("Invalid source archive.", 403);
@@ -297,9 +307,10 @@ export const submitAction = trustedDeployRoute(
     const result = await new InitializeDeploymentService().call(
       environment,
       {
-        contentHash: "-",
+        contentHash: fromBundle && input.contentHash ? input.contentHash : "-",
         type: "MANAGED",
         isNativeBuild: true,
+        ...(fromBundle ? { fromBundle: true } : {}),
         runtime: input.runtime,
         artifactKey: input.artifactKey,
         configFilePath: input.configFilePath,

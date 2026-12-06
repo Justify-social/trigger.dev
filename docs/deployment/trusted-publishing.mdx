@@ -136,7 +136,7 @@ Use `--env staging` or `--env preview --branch BRANCH` for other environments. P
 
 ## Limits and troubleshooting
 
-- Only full build-server builds are supported. Local builds, Depot builds, `--local-bundle`, `--from-bundle`, and `--dry-run` are not supported.
+- Only build-server builds are supported: from source, or from a bundle made with `deploy --build-only` and passed with `--from`. Local builds, Depot builds, `--local-bundle`, `--from-bundle`, and `--dry-run` are not supported. A `--from` bundle must not set build environment variables, and its synced variables are refused unless you pass `--skip-sync-env-vars`.
 - The CLI receives no Trigger.dev API key or permission to read or sync environment variables. That work happens inside the build server. Authorized build and task code can still access the target environment's secrets.
 - Submissions are not automatically retried. If a response is lost, check the dashboard before deploying again.
 - If authorization fails, check the project ref, pinned IDs, saved environment settings, scope, additional claims, and `id-token: write` permission.
